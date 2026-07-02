@@ -1,13 +1,12 @@
 /// <summary>
 /// MCP Schema Rewriting Proxy for Copilot Studio Custom Connector.
 ///
-/// Splits the polymorphic Smartsheet cell "value" field into typed siblings so
-/// Copilot's strict validation accepts it, then collapses it back on the way up.
-///
 ///   tools/list  (response, server → Copilot):
-///     For every cell schema (properties has both columnId and value), "value"
-///     is replaced with stringValue / booleanValue / intValue / floatValue, and
-///     dropped from "required".
+///     - Rewrites numeric exclusiveMinimum/exclusiveMaximum to their inclusive
+///       minimum/maximum equivalents, which Copilot's validator accepts.
+///     - For every cell schema (properties has both columnId and value), "value"
+///       is replaced with stringValue / booleanValue / intValue / floatValue, and
+///       dropped from "required".
 ///
 ///   tools/call  (request, Copilot → server):
 ///     Whichever typed field is set is collapsed back into a single "value", the
