@@ -287,13 +287,10 @@ public class Script : ScriptBase
                 }
             }
 
-            // Recurse through the usual sub-schema holders for nested lists.
-            foreach (var key in new[] { "items", "allOf", "anyOf", "oneOf", "$defs", "definitions" })
+            // Recurse into items to handle nested array-of-objects schemas.
+            if (obj["items"] != null)
             {
-                if (obj[key] != null)
-                {
-                    FlattenObjectArraysToString(obj[key]);
-                }
+                FlattenObjectArraysToString(obj["items"]);
             }
         }
         else if (token is JArray arr)
