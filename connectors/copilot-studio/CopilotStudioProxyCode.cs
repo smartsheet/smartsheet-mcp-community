@@ -309,14 +309,9 @@ public class Script : ScriptBase
             return false;
         }
 
-        var items = schema["items"];
-        if (items is JObject itemObj)
+        if (schema["items"] is JObject itemObj)
         {
             return IsObjectSchema(itemObj);
-        }
-        if (items is JArray itemArr)
-        {
-            return itemArr.OfType<JObject>().Any(IsObjectSchema);
         }
 
         return false;
@@ -330,15 +325,7 @@ public class Script : ScriptBase
             // No explicit type: treat as array only if it has items.
             return type == "array" && schema["items"] != null;
         }
-        if (t.Type == JTokenType.String)
-        {
-            return string.Equals(t.ToString(), type, StringComparison.Ordinal);
-        }
-        if (t is JArray types)
-        {
-            return types.Any(x => string.Equals(x?.ToString(), type, StringComparison.Ordinal));
-        }
-        return false;
+        return string.Equals(t.ToString(), type, StringComparison.Ordinal);
     }
 
     private bool IsObjectSchema(JObject schema)
@@ -347,19 +334,7 @@ public class Script : ScriptBase
         {
             return true;
         }
-        if (schema["properties"] != null || schema["$ref"] != null)
-        {
-            return true;
-        }
-        foreach (var key in new[] { "allOf", "anyOf", "oneOf" })
-        {
-            if (schema[key] is JArray arr && arr.OfType<JObject>().Any(s =>
-                SchemaHasType(s, "object") || s["properties"] != null || s["$ref"] != null))
-            {
-                return true;
-            }
-        }
-        return false;
+        return schema["properties"] != null || schema["$ref"] != null;
     }
 
     private JObject BuildJsonStringSchema(JObject originalArraySchema)
