@@ -1,17 +1,34 @@
 /// <summary>
-/// MCP Schema Rewriting Proxy for Copilot Studio Custom Connector.
+/// MCP Schema Rewriting Proxy for a Copilot Studio Custom Connector.
 ///
-///   tools/list  (response, server → Copilot):
-///     - Rewrites numeric exclusiveMinimum/exclusiveMaximum to their inclusive
-///       minimum/maximum equivalents, which Copilot's validator accepts.
-///     - For every cell schema (properties has both columnId and value), "value"
-///       is replaced with stringValue / booleanValue / intValue / floatValue, and
-///       dropped from "required".
+/// tools/list (response) transforms:
+///   1. Every "array of objects" parameter on EVERY tool is collapsed into a
+///      single string parameter (the LLM supplies a JSON-encoded array).
+///      Copilot Studio custom connectors don't reliably support arrays of objects
+///      as tool inputs, so this makes such tools usable while leaving every other
+///      argument exactly as the MCP server declared it.
+///   2. For every cell schema (properties has both columnId and value), "value"
+///      is replaced with stringValue / booleanValue / intValue / floatValue, and
+///      dropped from "required".
 ///
-///   tools/call  (request, Copilot → server):
-///     Whichever typed field is set is collapsed back into a single "value", the
-///     typed fields are stripped, and any cell left with a columnId but no value
-///     is dropped (a valueless cell triggers Smartsheet error 1012).
+/// tools/call (request) transform:
+///   3. Any argument the LLM sent as a JSON-encoded array string (starting with
+///      '[') is parsed back into a real array before forwarding, so the MCP server
+///      receives the structured value it expects. This reverses (1).
+///   4. Whichever typed field is set is collapsed back into a single "value", the
+///      typed fields are stripped, and any cell left with a columnId but no value
+///      is dropped (a valueless cell triggers Smartsheet error 1012).
+///
+/// No tools are filtered and no arguments are hidden, removed, or injected —
+/// every tool is exposed as-is aside from the array flattening and cell-value
+/// splitting.
+///
+/// The proxy sets Accept: application/json on tools/list requests so the MCP
+/// server responds with plain JSON rather than Server-Sent Events.
+///
+/// Only System / System.Collections.Generic / System.Linq / System.Text /
+/// System.Net.Http(.Headers) / Newtonsoft.Json(.Linq) are used, all on the
+/// supported .NET Standard 2.0 namespace list for custom connectors.
 /// </summary>
 public class Script : ScriptBase
 {
@@ -20,22 +37,28 @@ public class Script : ScriptBase
 
     public override async Task<HttpResponseMessage> ExecuteAsync()
     {
-        var requestBody = string.Empty;
+        // Read + parse the JSON-RPC request once. ReadAsStringAsync buffers the
+        // content, so forwarding the same request afterwards still sends a body.
+        JObject requestJson = null;
+        string method = null;
+
         if (this.Context.Request.Content != null)
         {
-            requestBody = await this.Context.Request.Content.ReadAsStringAsync().ConfigureAwait(false);
-        }
+            var requestBody = await this.Context.Request.Content
+                .ReadAsStringAsync().ConfigureAwait(false);
 
-        JObject req = null;
-        string method = null;
-        if (!string.IsNullOrWhiteSpace(requestBody))
-        {
-            try
+            if (!string.IsNullOrWhiteSpace(requestBody))
             {
-                req = JObject.Parse(requestBody);
-                method = req["method"]?.ToString();
+                try
+                {
+                    requestJson = JObject.Parse(requestBody);
+                    method = requestJson["method"]?.ToString();
+                }
+                catch
+                {
+                    // Not JSON-RPC we recognize — just forward it.
+                }
             }
-            catch { }
         }
 
         if (method == "tools/list")
@@ -43,27 +66,144 @@ public class Script : ScriptBase
             return await HandleToolsList().ConfigureAwait(false);
         }
 
-        if (method == "tools/call" && req != null)
+        if (method == "tools/call" && requestJson != null)
         {
-            return await HandleToolsCall(req, requestBody).ConfigureAwait(false);
+            // Reverse the array-of-objects flattening for every tool.
+            bool changed = UnwrapJsonStringArguments(requestJson);
+
+            // Collapse typed cell fields back into "value" and drop empty cells.
+            if (requestJson["params"] is JObject prms2 && prms2["arguments"] != null)
+            {
+                CollapseSyntheticValuesRecursive(prms2["arguments"]);
+                changed = true;
+            }
+
+            if (changed)
+            {
+                this.Context.Request.Content =
+                    CreateJsonContent(requestJson.ToString(Newtonsoft.Json.Formatting.None));
+            }
         }
 
-        return await this.Context.SendAsync(
-            this.Context.Request,
-            this.CancellationToken
-        ).ConfigureAwait(false);
+        return await this.Context.SendAsync(this.Context.Request, this.CancellationToken)
+            .ConfigureAwait(false);
     }
 
-    // ---- tools/list: rewrite the schema Copilot sees ----
+    // =====================================================================
+    // tools/call — request rewriting
+    // =====================================================================
+
+    /// <summary>
+    /// Recursively converts any argument the LLM supplied as a JSON-encoded
+    /// array string (starting with '[') back into a real array. Returns true
+    /// if anything was converted.
+    /// </summary>
+    private bool UnwrapJsonStringArguments(JObject requestJson)
+    {
+        if (requestJson?["params"] is JObject prms && prms["arguments"] != null)
+        {
+            return UnwrapJsonStrings(prms["arguments"]);
+        }
+        return false;
+    }
+
+    private bool UnwrapJsonStrings(JToken token)
+    {
+        bool changed = false;
+
+        if (token is JObject obj)
+        {
+            foreach (var prop in obj.Properties().ToList())
+            {
+                if (prop.Value != null && prop.Value.Type == JTokenType.String)
+                {
+                    var parsed = TryParseJsonContainer(prop.Value.Value<string>());
+                    if (parsed != null)
+                    {
+                        prop.Value = parsed;
+                        changed = true;
+                        UnwrapJsonStrings(parsed); // handle nested encoded strings
+                    }
+                }
+                else
+                {
+                    changed |= UnwrapJsonStrings(prop.Value);
+                }
+            }
+        }
+        else if (token is JArray arr)
+        {
+            for (int i = 0; i < arr.Count; i++)
+            {
+                var element = arr[i];
+                if (element != null && element.Type == JTokenType.String)
+                {
+                    var parsed = TryParseJsonContainer(element.Value<string>());
+                    if (parsed != null)
+                    {
+                        arr[i] = parsed;
+                        changed = true;
+                        UnwrapJsonStrings(parsed);
+                    }
+                }
+                else
+                {
+                    changed |= UnwrapJsonStrings(element);
+                }
+            }
+        }
+
+        return changed;
+    }
+
+    /// <summary>
+    /// Parses a string only if it holds a JSON array, since the flattening (step 1)
+    /// only converts array-of-objects parameters to strings. Plain strings and
+    /// strings containing JSON objects are left untouched.
+    /// </summary>
+    private JToken TryParseJsonContainer(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var trimmed = value.TrimStart();
+        if (trimmed.Length == 0 || trimmed[0] != '[')
+        {
+            return null;
+        }
+
+        try
+        {
+            var parsed = JToken.Parse(value);
+            if (parsed is JArray)
+            {
+                return parsed;
+            }
+        }
+        catch
+        {
+            // Not valid JSON — leave the string as-is.
+        }
+
+        return null;
+    }
+
+    // =====================================================================
+    // tools/list — response rewriting
+    // =====================================================================
 
     private async Task<HttpResponseMessage> HandleToolsList()
     {
-        HttpResponseMessage upstream = await this.Context.SendAsync(
-            this.Context.Request,
-            this.CancellationToken
-        ).ConfigureAwait(false);
+        this.Context.Request.Headers.Accept.Clear();
+        this.Context.Request.Headers.Accept.Add(
+            new MediaTypeWithQualityHeaderValue("application/json"));
 
-        if (!upstream.IsSuccessStatusCode)
+        var upstream = await this.Context.SendAsync(this.Context.Request, this.CancellationToken)
+            .ConfigureAwait(false);
+
+        if (!upstream.IsSuccessStatusCode || upstream.Content == null)
         {
             return upstream;
         }
@@ -74,40 +214,177 @@ public class Script : ScriptBase
             return upstream;
         }
 
-        try
+        var newJson = TransformJson(body);
+        if (newJson != null)
         {
-            var json = JObject.Parse(body);
-            if (json["result"] is JObject result && result["tools"] is JArray tools)
-            {
-                SanitizeSchemaRecursive(tools);
-            }
-            upstream.Content = CreateJsonContent(json.ToString(Newtonsoft.Json.Formatting.None));
-        }
-        catch
-        {
-            // Parse failed — return as-is.
+            upstream.Content = CreateJsonContent(newJson);
         }
 
         return upstream;
     }
 
-    private void SanitizeSchemaRecursive(JToken token)
+    private string TransformJson(string body)
+    {
+        JObject json;
+        try
+        {
+            json = JObject.Parse(body);
+        }
+        catch
+        {
+            return null;
+        }
+
+        return TryFilterMessage(json)
+            ? json.ToString(Newtonsoft.Json.Formatting.None)
+            : null;
+    }
+
+    private bool TryFilterMessage(JObject message)
+    {
+        if (message["result"] is JObject result && result["tools"] is JArray tools)
+        {
+            FlattenObjectArraysForAllTools(tools);
+            SplitValueIntoTypedFieldsRecursive(tools);
+            return true;
+        }
+
+        return false;
+    }
+
+    // ---- GENERIC array-of-objects -> string flattening ----
+
+    private void FlattenObjectArraysForAllTools(JArray tools)
+    {
+        foreach (var tool in tools.OfType<JObject>())
+        {
+            FlattenObjectArraysToString(tool["inputSchema"]);
+            FlattenObjectArraysToString(tool["input_schema"]);
+        }
+    }
+
+    /// <summary>
+    /// Recursively replaces every "array of objects" property in a JSON Schema
+    /// with a single string property (JSON-encoded). Arrays of primitives and
+    /// single object properties are left untouched.
+    /// </summary>
+    private void FlattenObjectArraysToString(JToken token)
     {
         if (token is JObject obj)
         {
-            FixExclusiveMinMax(obj);
+            if (obj["properties"] is JObject props)
+            {
+                foreach (var prop in props.Properties().ToList())
+                {
+                    if (prop.Value is JObject propSchema && IsArrayOfObjects(propSchema))
+                    {
+                        props[prop.Name] = BuildJsonStringSchema(propSchema);
+                    }
+                    else
+                    {
+                        FlattenObjectArraysToString(prop.Value);
+                    }
+                }
+            }
+
+            // Recurse into items to handle nested array-of-objects schemas.
+            if (obj["items"] != null)
+            {
+                FlattenObjectArraysToString(obj["items"]);
+            }
+        }
+        else if (token is JArray arr)
+        {
+            foreach (var item in arr.ToList())
+            {
+                FlattenObjectArraysToString(item);
+            }
+        }
+    }
+
+    private bool IsArrayOfObjects(JObject schema)
+    {
+        if (!SchemaHasType(schema, "array"))
+        {
+            return false;
+        }
+
+        if (schema["items"] is JObject itemObj)
+        {
+            return IsObjectSchema(itemObj);
+        }
+
+        return false;
+    }
+
+    private bool SchemaHasType(JObject schema, string type)
+    {
+        var t = schema["type"];
+        if (t == null)
+        {
+            // No explicit type: treat as array only if it has items.
+            return type == "array" && schema["items"] != null;
+        }
+        return string.Equals(t.ToString(), type, StringComparison.Ordinal);
+    }
+
+    private bool IsObjectSchema(JObject schema)
+    {
+        if (SchemaHasType(schema, "object"))
+        {
+            return true;
+        }
+        return schema["properties"] != null || schema["$ref"] != null;
+    }
+
+    private JObject BuildJsonStringSchema(JObject originalArraySchema)
+    {
+        var description = originalArraySchema["description"]?.ToString();
+
+        var sb = new StringBuilder();
+        if (!string.IsNullOrWhiteSpace(description))
+        {
+            sb.Append(description.Trim());
+            if (!description.TrimEnd().EndsWith(".", StringComparison.Ordinal))
+            {
+                sb.Append('.');
+            }
+            sb.Append(' ');
+        }
+        sb.Append("Provide this value as a JSON-encoded array of objects (a string).");
+
+        // Include the inline item shape (if any) so the model knows the fields.
+        if (originalArraySchema["items"] is JObject items && items["properties"] is JObject)
+        {
+            sb.Append(" Each array item must match this JSON schema: ");
+            sb.Append(items.ToString(Newtonsoft.Json.Formatting.None));
+        }
+
+        return new JObject
+        {
+            ["type"] = "string",
+            ["description"] = sb.ToString()
+        };
+    }
+
+    // ---- Cell value splitting (tools/list) ----
+
+    private void SplitValueIntoTypedFieldsRecursive(JToken token)
+    {
+        if (token is JObject obj)
+        {
             SplitValueIntoTypedFields(obj);
 
             foreach (var key in obj.Properties().Select(p => p.Name).ToList())
             {
-                SanitizeSchemaRecursive(obj[key]);
+                SplitValueIntoTypedFieldsRecursive(obj[key]);
             }
         }
         else if (token is JArray arr)
         {
             foreach (var item in arr)
             {
-                SanitizeSchemaRecursive(item);
+                SplitValueIntoTypedFieldsRecursive(item);
             }
         }
     }
@@ -139,80 +416,7 @@ public class Script : ScriptBase
         }
     }
 
-    /// <summary>
-    /// Normalizes exclusiveMinimum/Maximum into minimum/maximum, which Copilot's
-    /// validator handles; applied wherever it appears in the schema.
-    /// </summary>
-    private void FixExclusiveMinMax(JObject obj)
-    {
-        var exMin = obj["exclusiveMinimum"];
-        if (exMin != null && (exMin.Type == JTokenType.Integer || exMin.Type == JTokenType.Float))
-        {
-            if (exMin.Type == JTokenType.Integer)
-            {
-                long newMin = exMin.Value<long>() + 1;
-                obj.Remove("exclusiveMinimum");
-                if (obj["minimum"] == null || obj["minimum"].Value<long>() < newMin)
-                    obj["minimum"] = newMin;
-            }
-            else
-            {
-                double v = exMin.Value<double>();
-                obj.Remove("exclusiveMinimum");
-                if (obj["minimum"] == null)
-                    obj["minimum"] = v;
-            }
-        }
-
-        var exMax = obj["exclusiveMaximum"];
-        if (exMax != null && (exMax.Type == JTokenType.Integer || exMax.Type == JTokenType.Float))
-        {
-            if (exMax.Type == JTokenType.Integer)
-            {
-                long newMax = exMax.Value<long>() - 1;
-                obj.Remove("exclusiveMaximum");
-                if (obj["maximum"] == null || obj["maximum"].Value<long>() > newMax)
-                    obj["maximum"] = newMax;
-            }
-            else
-            {
-                double v = exMax.Value<double>();
-                obj.Remove("exclusiveMaximum");
-                if (obj["maximum"] == null)
-                    obj["maximum"] = v;
-            }
-        }
-    }
-
-    // ---- tools/call: collapse typed fields back into "value" ----
-
-    private async Task<HttpResponseMessage> HandleToolsCall(JObject req, string originalBody)
-    {
-        string rewritten;
-        try
-        {
-            CollapseSyntheticValuesRecursive(req);
-            rewritten = req.ToString(Newtonsoft.Json.Formatting.None);
-        }
-        catch
-        {
-            rewritten = originalBody;
-        }
-
-        // Fresh outbound request so the modified body is unambiguously the one sent.
-        var outbound = new HttpRequestMessage(
-            this.Context.Request.Method,
-            this.Context.Request.RequestUri);
-
-        foreach (var header in this.Context.Request.Headers)
-        {
-            outbound.Headers.TryAddWithoutValidation(header.Key, header.Value);
-        }
-
-        outbound.Content = CreateJsonContent(rewritten);
-
-        return await this.Context.SendAsync(outbound, this.CancellationToken).ConfigureAwait(false);
-    }
+    // ---- Cell value collapsing (tools/call) ----
 
     /// <summary>
     /// Collapses the first present, non-null typed field into "value" (so false/0
